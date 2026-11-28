@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -185,13 +187,18 @@ func TestRenderHTML(t *testing.T) {
 		StartHour:   1699900000,
 		LogDir:      "/tmp/xray",
 		DBPath:      "/root/xray/ana-proxy.db",
-		Totals:      Counts{Requests: 10, Proxy: 4, Direct: 5, Block: 1},
-		ProxyRate:   44.4,
+		LogFiles: []LogFileSize{
+			{Name: "info.log", Size: 28 << 20},
+			{Name: "error.log", Size: 54 << 10},
+		},
+		Totals:    Counts{Requests: 10, Proxy: 4, Direct: 5, Block: 1},
+		ProxyRate: 44.4,
 		TopHosts: []HostStat{
 			{Host: "a.com", Kind: "domain", Total: 10, Proxy: 4, Direct: 5, Block: 1},
 		},
 		TopProxy:        proxy,
 		TopDirect:       []HostStat{{Host: "a<b>.com", Kind: "domain", Total: 1, Direct: 1}},
+		TopBlock:        []HostStat{{Host: "banned.com", Kind: "domain", Total: 5, Block: 5}},
 		ErrorCategories: []CatStat{{Category: "read_response", Count: 2}},
 		TopErrors:       []ErrStat{{Level: "Warning", Category: "read_response", Message: "<x>", Count: 2}},
 		Hourly:          []HourStat{{Hour: 1699900000, Total: 10, Proxy: 4, Direct: 5, Block: 1}},
@@ -212,6 +219,12 @@ func TestRenderHTML(t *testing.T) {
 	if !strings.Contains(out, "/api/route") || !strings.Contains(out, "data-tag=\"direct\"") {
 		t.Error("缺少一键路由按钮")
 	}
+	if !strings.Contains(out, "data-tag=\"block\"") || !strings.Contains(out, "禁止连接") {
+		t.Error("缺少禁止连接按钮")
+	}
+	if !strings.Contains(out, "禁止访问（按拦截次数）") || !strings.Contains(out, "banned.com") {
+		t.Error("缺少禁止访问列表")
+	}
 	// 12 条代理记录默认折叠后 2 条
 	if got := strings.Count(out, "class=\"extra\""); got != 2 {
 		t.Errorf("折叠行数 = %d, 期望 2", got)
@@ -221,5 +234,76 @@ func TestRenderHTML(t *testing.T) {
 	}
 	if !strings.Contains(out, "发起 IP") || !strings.Contains(out, "192.168.0.18") {
 		t.Error("直连/代理表格缺少发起 IP 列")
+	}
+	if !strings.Contains(out, "当前日志大小") || !strings.Contains(out, "info.log 28.0 MiB") || !strings.Contains(out, "合计 28.1 MiB") {
+		t.Error("日志清理区块缺少人类可读的日志大小")
+	}
+}
+
+func TestMarkHostRulesAndDisabledButtons(t *testing.T) {
+	cfg := map[string]any{
+		"outbounds": []any{
+			map[string]any{"tag": "proxy"},
+			map[string]any{"tag": "direct"},
+			map[string]any{"tag": "block"},
+		},
+		"routing": map[string]any{"rules": []any{
+			map[string]any{"type": "field", "outboundTag": "direct", "domain": []any{"domain:existing.com"}},
+			map[string]any{"type": "field", "outboundTag": "block", "ip": []any{"1.2.3.4/32"}},
+		}},
+	}
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rd := &ReportData{
+		TopProxy:  []HostStat{{Host: "existing.com", Kind: "domain"}},
+		TopDirect: []HostStat{{Host: "sub.existing.com", Kind: "domain"}},
+		TopBlock:  []HostStat{{Host: "1.2.3.4", Kind: "ip"}},
+	}
+	markHostRules(rd, path)
+	if !hasTag(rd.TopProxy[0].Tags, "direct") {
+		t.Errorf("existing.com 应命中直连规则: %v", rd.TopProxy[0].Tags)
+	}
+	if !hasTag(rd.TopDirect[0].Tags, "direct") {
+		t.Errorf("子域名应命中直连规则: %v", rd.TopDirect[0].Tags)
+	}
+	if !hasTag(rd.TopBlock[0].Tags, "block") {
+		t.Errorf("1.2.3.4 应命中禁止规则: %v", rd.TopBlock[0].Tags)
+	}
+
+	out := renderHTML(rd, testLoc())
+	if !strings.Contains(out, `data-tag="direct" title="加入直连规则（已在规则中）" disabled`) {
+		t.Error("已在直连规则中的按钮未置灰")
+	}
+	if !strings.Contains(out, `data-tag="block" title="禁止连接该域名/IP（已在规则中）" disabled`) {
+		t.Error("已在禁止规则中的按钮未置灰")
+	}
+	if !strings.Contains(out, `data-tag="proxy" title="加入代理规则">代理`) {
+		t.Error("未命中的代理按钮不应置灰")
+	}
+}
+
+func TestHumanBytes(t *testing.T) {
+	cases := []struct {
+		in   int64
+		want string
+	}{
+		{0, "0 B"},
+		{1023, "1023 B"},
+		{1024, "1.0 KiB"},
+		{1536, "1.5 KiB"},
+		{28 << 20, "28.0 MiB"},
+		{3 << 30, "3.0 GiB"},
+	}
+	for _, c := range cases {
+		if got := humanBytes(c.in); got != c.want {
+			t.Errorf("humanBytes(%d) = %q, want %q", c.in, got, c.want)
+		}
 	}
 }

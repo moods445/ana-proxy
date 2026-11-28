@@ -126,6 +126,13 @@ func (s *Store) setMeta(k, v string) error {
 	return err
 }
 
+// tableCount 返回内置表的行数，表名仅由内部常量传入。
+func (s *Store) tableCount(table string) (int64, error) {
+	var n int64
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n)
+	return n, err
+}
+
 // LogState 记录单个日志文件的读取进度。
 type LogState struct {
 	Path    string
@@ -315,6 +322,7 @@ type HostStat struct {
 	Direct  int64         `json:"direct"`
 	Block   int64         `json:"block"`
 	Clients []ClientCount `json:"clients,omitempty"`
+	Tags    []string      `json:"tags,omitempty"`
 }
 
 // ClientCount 单个发起请求 IP 的次数。

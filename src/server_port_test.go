@@ -29,3 +29,15 @@ func TestListenWithRetry(t *testing.T) {
 		t.Fatal("显式端口被占用时应报错")
 	}
 }
+
+func TestPortAvailable(t *testing.T) {
+	occupied, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	port := occupied.Addr().(*net.TCPAddr).Port
+	if portAvailable(port) {
+		t.Errorf("端口 %d 已占用，portAvailable 应返回 false", port)
+	}
+}

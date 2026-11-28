@@ -15,6 +15,9 @@ const (
 	infoLogName  = "info.log"
 	errorLogName = "error.log"
 	batchLines   = 50000
+
+	// clientBackfillMetaKey 标记旧数据库的「发起 IP」历史回填是否已完成。
+	clientBackfillMetaKey = "client_backfill"
 )
 
 // FileResult 单个日志文件本轮的处理结果。
@@ -67,6 +70,10 @@ func (a *Analyzer) Analyze(retention time.Duration, prune bool, now time.Time) (
 
 	infoPath := filepath.Join(a.logDir, infoLogName)
 	errPath := filepath.Join(a.logDir, errorLogName)
+
+	if err := a.ensureClientBackfill(infoPath); err != nil {
+		return nil, err
+	}
 
 	infoFR, err := a.analyzeFile(infoPath, false)
 	if err != nil {
@@ -146,6 +153,101 @@ func (a *Analyzer) Analyze(retention time.Duration, prune bool, now time.Time) (
 		return nil, err
 	}
 	return res, nil
+}
+
+// ensureClientBackfill 为旧版本数据库补齐「发起 IP」聚合。
+// 旧版本只写 hour_host，升级后增量读取不会重扫历史日志，直连/代理表格的来源列会为空。
+// 仅在「已有访问统计但完全没有来源 IP」时执行一次，只写 hour_host_client，不改变读取进度与其它统计。
+func (a *Analyzer) ensureClientBackfill(path string) error {
+	if v, ok := a.store.metaValue(clientBackfillMetaKey); ok && v == "1" {
+		return nil
+	}
+	clients, err := a.store.tableCount("hour_host_client")
+	if err != nil {
+		return err
+	}
+	hosts, err := a.store.tableCount("hour_host")
+	if err != nil {
+		return err
+	}
+	if clients > 0 || hosts == 0 {
+		return a.store.setMeta(clientBackfillMetaKey, "1")
+	}
+	if _, err := os.Stat(path); err != nil {
+		// 日志已被清理，暂不回填，下次分析再试。
+		return nil
+	}
+	scanned, err := a.backfillClients(path)
+	if err != nil {
+		return err
+	}
+	if err := a.store.setMeta(clientBackfillMetaKey, "1"); err != nil {
+		return err
+	}
+	if a.verbose {
+		fmt.Printf("  info.log: 补齐发起 IP，扫描 %d 行\n", scanned)
+	}
+	return nil
+}
+
+// backfillClients 从日志开头扫描一遍，仅聚合「主机 + 发起 IP + 出口」。
+func (a *Analyzer) backfillClients(path string) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	reader := bufio.NewReaderSize(f, 1<<20)
+	clients := make(map[hostClientKey]int64)
+	var scanned, linesInBatch int64
+
+	flush := func() error {
+		if len(clients) == 0 {
+			return nil
+		}
+		tx, err := a.store.db.Begin()
+		if err != nil {
+			return err
+		}
+		if err := a.store.upsertHostClients(tx, clients); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		clients = make(map[hostClientKey]int64)
+		return nil
+	}
+
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			scanned++
+			linesInBatch++
+			txt := string(bytes.TrimRight(line, "\r\n"))
+			if rec, ok := parseInfoLine(txt, a.loc); ok && rec.Client != "" {
+				clients[hostClientKey{Hour: rec.Hour, Host: rec.Host, Client: rec.Client, Outbound: rec.Outbound}]++
+			}
+			if linesInBatch >= batchLines || len(clients) > 50000 {
+				if err := flush(); err != nil {
+					return scanned, err
+				}
+				linesInBatch = 0
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return scanned, readErr
+		}
+	}
+	if err := flush(); err != nil {
+		return scanned, err
+	}
+	return scanned, nil
 }
 
 // analyzeFile 从上次偏移继续读取单个日志文件。

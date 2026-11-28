@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
 const (
@@ -88,14 +91,19 @@ func cmdInstall(args []string) error {
 	if err != nil {
 		return fmt.Errorf("获取程序路径失败: %w", err)
 	}
-	// 未指定 -p 时沿用已安装服务的端口，保证重新部署后访问地址不变。
+	// 未指定 -p 时沿用已固定的 20000+ 端口；旧版本遗留的范围外端口（如 8080）重新随机。
 	port := o.port
+	reused := false
 	if !o.portSet {
-		if p := servicePort(); p > 0 {
+		if p := servicePort(); p >= minPort && p <= maxPort {
+			port = p
+			reused = true
+		} else if p, ok := freePort(); ok {
 			port = p
 		}
 	}
-	script := fmt.Sprintf(`#!/bin/sh /etc/rc.common
+	writeScript := func() error {
+		script := fmt.Sprintf(`#!/bin/sh /etc/rc.common
 
 USE_PROCD=1
 START=95
@@ -109,8 +117,10 @@ start_service() {
 	procd_close_instance
 }
 `, shellQuote(exe), port, shellQuote(o.logDir), shellQuote(o.dbPath), shellQuote(o.config),
-		o.retention, o.days, o.limit, o.interval)
-	if err := os.WriteFile(initScriptPath, []byte(script), 0o755); err != nil {
+			o.retention, o.days, o.limit, o.interval)
+		return os.WriteFile(initScriptPath, []byte(script), 0o755)
+	}
+	if err := writeScript(); err != nil {
 		return err
 	}
 	// 清理旧版本写入的 cron 任务，避免重复分析。
@@ -125,6 +135,22 @@ start_service() {
 		return err
 	}
 	_ = runInit("stop")
+	// 结束遗留的手动/旧版本网页进程，否则端口被占用时新版本无法接管。
+	stopStaleServers(exe)
+	// 已固定的端口不再改变；仍被其它程序占用时直接报错，由用户决定是否换端口。
+	if !portAvailable(port) {
+		if o.portSet || reused {
+			return fmt.Errorf("端口 %d 已被其它程序占用，请停止占用进程或使用 -p 指定其它端口后重试", port)
+		}
+		if p, ok := freePort(); ok {
+			port = p
+			if err := writeScript(); err != nil {
+				return err
+			}
+		} else {
+			return fmt.Errorf("未找到空闲端口，请使用 -p 指定端口后重试")
+		}
+	}
 	if err := runInit("start"); err != nil {
 		return err
 	}
@@ -165,6 +191,61 @@ func cmdUninstall(args []string) error {
 		}
 	}
 	return nil
+}
+
+// stopStaleServers 结束同名的遗留网页进程（无子命令或 serve），
+// 避免旧版本或手动启动的实例继续占用端口、提供旧页面。
+func stopStaleServers(exe string) {
+	name := filepath.Base(exe)
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return
+	}
+	self, parent := os.Getpid(), os.Getppid()
+	var pids []int
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == self || pid == parent {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil || len(b) == 0 {
+			continue
+		}
+		args := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
+		if len(args) == 0 || filepath.Base(args[0]) != name {
+			continue
+		}
+		if len(args) > 1 && args[1] != "serve" {
+			continue
+		}
+		pids = append(pids, pid)
+	}
+	if len(pids) == 0 {
+		return
+	}
+	for _, pid := range pids {
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		alive := false
+		for _, pid := range pids {
+			if processAlive(pid) {
+				alive = true
+				break
+			}
+		}
+		if !alive {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	for _, pid := range pids {
+		if processAlive(pid) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
 }
 
 // servicePort 从 init 脚本中解析端口，供 status 展示。

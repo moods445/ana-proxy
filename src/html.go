@@ -64,8 +64,9 @@ td.ops,th.ops{text-align:right;white-space:nowrap}
 .act+.act{margin-left:6px}
 .act.direct{color:#6ee7b7;border-color:#10b981}
 .act.proxy{color:#7dd3fc;border-color:#0ea5e9}
+.act.block{color:#fca5a5;border-color:#ef4444}
 .act:hover{filter:brightness(1.15)}
-.act:disabled{opacity:.5;cursor:wait}
+.act:disabled{opacity:.5;cursor:not-allowed}
 .empty{color:var(--muted);padding:12px 0}
 .hbar{height:8px;background:#0b1220;border-radius:999px;overflow:hidden;min-width:60px}
 .hbar > i{display:block;height:100%;background:#38bdf8}
@@ -84,6 +85,7 @@ footer{margin-top:44px;color:var(--muted);font-size:12px;border-top:1px solid va
 .prune-row+.prune-row{border-top:1px solid var(--line)}
 .prune-t{font-weight:600}
 .prune-s{color:var(--muted);font-size:12px;margin-top:2px}
+.prune-size{color:var(--muted);font-size:12px;margin:-4px 0 10px}
 .act.danger{color:#fca5a5;border-color:#ef4444}
 .switch{position:relative;display:inline-block;width:44px;height:24px;flex:none}
 .switch input{opacity:0;width:0;height:0}
@@ -108,6 +110,7 @@ footer{margin-top:44px;color:var(--muted);font-size:12px;border-top:1px solid va
 <a href="#prune">日志清理</a>
 <a href="#proxy">代理访问</a>
 <a href="#direct">直连访问</a>
+<a href="#blocked">禁止访问</a>
 <a href="#hosts">总排行</a>
 <a href="#errors">错误统计</a>
 <a href="#hourly">按小时趋势</a>
@@ -149,6 +152,7 @@ footer{margin-top:44px;color:var(--muted);font-size:12px;border-top:1px solid va
 	}
 	fmt.Fprintf(&b, `<section id="prune">
 <h2>日志清理</h2>
+<div class="prune-size">当前日志大小：%s</div>
 <div class="prune">
 <div class="prune-row">
 <div class="prune-info"><div class="prune-t">删除三天以前的日志</div><div class="prune-s">先完成增量统计，再删除超过 %d 天的完整日志行，数据库统计不受影响</div></div>
@@ -160,10 +164,11 @@ footer{margin-top:44px;color:var(--muted);font-size:12px;border-top:1px solid va
 </div>
 </div>
 </section>
-`, retention, autoLabel, checked)
+`, esc(logSizeText(rd.LogFiles)), retention, autoLabel, checked)
 
 	htmlHostTable(&b, "proxy", "代理访问（按代理次数）", rd.TopProxy, true, true, esc)
 	htmlHostTable(&b, "direct", "直连访问（按直连次数）", rd.TopDirect, true, true, esc)
+	htmlHostTable(&b, "blocked", "禁止访问（按拦截次数）", rd.TopBlock, true, true, esc)
 	htmlHostTable(&b, "hosts", "域名/主机总排行 Top（按总次数）", rd.TopHosts, false, false, esc)
 
 	b.WriteString("<section id=\"errors\">\n")
@@ -268,6 +273,7 @@ footer{margin-top:44px;color:var(--muted);font-size:12px;border-top:1px solid va
   document.addEventListener('click', function (e) {
     var btn = e.target.closest ? e.target.closest('button.act') : null;
     if (!btn || !btn.dataset.host) return;
+    if (btn.dataset.tag === 'block' && !confirm('确定禁止 ' + btn.dataset.host + ' 连接吗？')) return;
     btn.disabled = true;
     fetch('/api/route', {
       method: 'POST',
@@ -373,9 +379,34 @@ func htmlHostTable(b *strings.Builder, id, title string, hosts []HostStat, colla
 		if showClients {
 			clientCell = "<td class=\"mono\">" + esc(clientLabel(h.Clients)) + "</td>"
 		}
-		fmt.Fprintf(b, "<tr%s><td>%d</td><td>%s</td><td><span class=\"%s\">%s</span></td>%s<td class=\"num\">%s</td><td class=\"num\">%s</td><td class=\"num\">%s</td><td class=\"num\">%s</td><td class=\"num\">%s</td><td class=\"ops\"><button type=\"button\" class=\"act direct\" data-host=\"%s\" data-tag=\"direct\" title=\"加入直连规则\">直连</button><button type=\"button\" class=\"act proxy\" data-host=\"%s\" data-tag=\"proxy\" title=\"加入代理规则\">代理</button></td></tr>\n",
+		ops := routeButtons(h.Tags, hostAttr, esc)
+		fmt.Fprintf(b, "<tr%s><td>%d</td><td>%s</td><td><span class=\"%s\">%s</span></td>%s<td class=\"num\">%s</td><td class=\"num\">%s</td><td class=\"num\">%s</td><td class=\"num\">%s</td><td class=\"num\">%s</td><td class=\"ops\">%s</td></tr>\n",
 			rowCls, i+1, esc(h.Host), kindTag, esc(h.Kind), clientCell, fmtNum(h.Total), fmtNum(h.Proxy),
-			fmtNum(h.Direct), fmtNum(h.Block), hostRate(h), hostAttr, hostAttr)
+			fmtNum(h.Direct), fmtNum(h.Block), hostRate(h), ops)
 	}
 	b.WriteString("</tbody></table>\n</section>\n")
+}
+
+// routeButtons 渲染一键路由按钮；主机已在对应规则中时置灰。
+func routeButtons(tags []string, hostAttr string, esc func(string) string) string {
+	buttons := []struct{ cls, tag, label, title string }{
+		{"direct", "direct", "直连", "加入直连规则"},
+		{"proxy", "proxy", "代理", "加入代理规则"},
+		{"block", "block", "禁止连接", "禁止连接该域名/IP"},
+	}
+	var b strings.Builder
+	for i, btn := range buttons {
+		disabled := ""
+		title := btn.title
+		if hasTag(tags, btn.tag) {
+			disabled = " disabled"
+			title += "（已在规则中）"
+		}
+		if i > 0 {
+			b.WriteString(" ")
+		}
+		fmt.Fprintf(&b, "<button type=\"button\" class=\"act %s\" data-host=\"%s\" data-tag=\"%s\" title=\"%s\"%s>%s</button>",
+			btn.cls, hostAttr, btn.tag, esc(title), disabled, btn.label)
+	}
+	return b.String()
 }

@@ -51,6 +51,29 @@ func listenWithRetry(port int, explicit bool) (net.Listener, int, error) {
 	return nil, tryPort, fmt.Errorf("端口 %d 监听失败（已重试 %d 次）: %w", tryPort, retries, lastErr)
 }
 
+// portAvailable 尝试监听端口，确认当前无人占用。
+func portAvailable(port int) bool {
+	if port <= 0 || port > 65535 {
+		return false
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
+}
+
+// freePort 在自动选端口范围内找出一个空闲端口。
+func freePort() (int, bool) {
+	for i := 0; i < 10; i++ {
+		if p := randomPort(); portAvailable(p) {
+			return p, true
+		}
+	}
+	return 0, false
+}
+
 // lanIP 自动选择路由器的局域网 IPv4 地址。
 func lanIP() string {
 	ifaces, err := net.Interfaces()
@@ -146,6 +169,7 @@ func (s *reportServer) handleHTML(w http.ResponseWriter, r *http.Request) {
 	}
 	rd.Retention = s.retentionDays()
 	rd.AutoPrune = s.autoPruneOn()
+	markHostRules(rd, s.xrayPath)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write([]byte(renderHTML(rd, s.zone())))
@@ -183,7 +207,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-// handleRoute 将页面提交的域名/IP 一键加入直连或代理规则。
+// handleRoute 将页面提交的域名/IP 一键加入直连、代理或禁止连接规则。
 func (s *reportServer) handleRoute(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "仅支持 POST"})
@@ -195,13 +219,16 @@ func (s *reportServer) handleRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tag := strings.TrimSpace(req.Tag)
-	if tag != "direct" && tag != "proxy" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "tag 只能是 direct 或 proxy"})
+	if tag != "direct" && tag != "proxy" && tag != "block" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "tag 只能是 direct、proxy 或 block"})
 		return
 	}
 	label := "直连"
-	if tag == "proxy" {
+	switch tag {
+	case "proxy":
 		label = "代理"
+	case "block":
+		label = "禁止连接"
 	}
 
 	path := s.xrayPath

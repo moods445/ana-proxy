@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -10,24 +12,32 @@ import (
 
 // ReportData 报告数据，可直接序列化为 JSON。
 type ReportData struct {
-	GeneratedAt     int64      `json:"generated_at"`
-	Days            int        `json:"days"`
-	Limit           int        `json:"limit"`
-	StartHour       int64      `json:"start_hour"`
-	LogDir          string     `json:"log_dir"`
-	DBPath          string     `json:"db_path"`
-	DBSize          int64      `json:"db_size"`
-	Totals          Counts     `json:"totals"`
-	ProxyRate       float64    `json:"proxy_rate"`
-	TopHosts        []HostStat `json:"top_hosts"`
-	TopProxy        []HostStat `json:"top_proxy"`
-	TopDirect       []HostStat `json:"top_direct"`
-	ErrorCategories []CatStat  `json:"error_categories"`
-	TopErrors       []ErrStat  `json:"top_errors"`
-	Hourly          []HourStat `json:"hourly"`
-	LastRun         *RunRecord `json:"last_run,omitempty"`
-	Retention       int        `json:"retention"`
-	AutoPrune       bool       `json:"auto_prune"`
+	GeneratedAt     int64         `json:"generated_at"`
+	Days            int           `json:"days"`
+	Limit           int           `json:"limit"`
+	StartHour       int64         `json:"start_hour"`
+	LogDir          string        `json:"log_dir"`
+	DBPath          string        `json:"db_path"`
+	DBSize          int64         `json:"db_size"`
+	LogFiles        []LogFileSize `json:"log_files"`
+	Totals          Counts        `json:"totals"`
+	ProxyRate       float64       `json:"proxy_rate"`
+	TopHosts        []HostStat    `json:"top_hosts"`
+	TopProxy        []HostStat    `json:"top_proxy"`
+	TopDirect       []HostStat    `json:"top_direct"`
+	TopBlock        []HostStat    `json:"top_block"`
+	ErrorCategories []CatStat     `json:"error_categories"`
+	TopErrors       []ErrStat     `json:"top_errors"`
+	Hourly          []HourStat    `json:"hourly"`
+	LastRun         *RunRecord    `json:"last_run,omitempty"`
+	Retention       int           `json:"retention"`
+	AutoPrune       bool          `json:"auto_prune"`
+}
+
+// LogFileSize 日志文件当前大小。
+type LogFileSize struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
 }
 
 func truncHour(t time.Time) int64 { return t.Unix() - t.Unix()%3600 }
@@ -48,6 +58,13 @@ func buildReport(s *Store, logDir string, days, limit int, now time.Time) (*Repo
 		LogDir:      logDir,
 		DBPath:      s.path,
 		DBSize:      s.SizeBytes(),
+	}
+	for _, name := range []string{infoLogName, errorLogName} {
+		var size int64
+		if fi, err := os.Stat(filepath.Join(logDir, name)); err == nil {
+			size = fi.Size()
+		}
+		rd.LogFiles = append(rd.LogFiles, LogFileSize{Name: name, Size: size})
 	}
 	var err error
 	if rd.Totals, err = s.Summary(startHour); err != nil {
@@ -74,6 +91,15 @@ func buildReport(s *Store, logDir string, days, limit int, now time.Time) (*Repo
 		return nil, err
 	} else {
 		attachClients(rd.TopDirect, clients)
+	}
+	if rd.TopBlock, err = s.TopHosts(startHour, "block", 0); err != nil {
+		return nil, err
+	}
+	rd.TopBlock = filterHosts(rd.TopBlock, func(h HostStat) bool { return h.Block > 0 })
+	if clients, err := s.HostClients(startHour, "block"); err != nil {
+		return nil, err
+	} else {
+		attachClients(rd.TopBlock, clients)
 	}
 	if rd.ErrorCategories, err = s.ErrorCategories(startHour); err != nil {
 		return nil, err
@@ -128,6 +154,39 @@ func clientLabel(clients []ClientCount) string {
 		s += fmt.Sprintf(" 等 %d 个", len(clients))
 	}
 	return s
+}
+
+// humanBytes 把字节数格式化为人类可读大小（1024 进制）。
+func humanBytes(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := []string{"KiB", "MiB", "GiB", "TiB"}
+	v := float64(n)
+	for _, u := range units {
+		v /= 1024
+		if v < 1024 {
+			return fmt.Sprintf("%.1f %s", v, u)
+		}
+	}
+	return fmt.Sprintf("%.1f PiB", v/1024)
+}
+
+// logSizeText 汇总日志文件大小，如 "info.log 26.8 MiB · error.log 54.4 KiB · 合计 26.9 MiB"。
+func logSizeText(files []LogFileSize) string {
+	if len(files) == 0 {
+		return "无日志文件"
+	}
+	var total int64
+	parts := make([]string, 0, len(files)+1)
+	for _, f := range files {
+		total += f.Size
+		parts = append(parts, f.Name+" "+humanBytes(f.Size))
+	}
+	if len(files) > 1 {
+		parts = append(parts, "合计 "+humanBytes(total))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func fmtNum(n int64) string {
@@ -204,6 +263,7 @@ func renderMarkdown(rd *ReportData, loc *time.Location) string {
 
 	writeHostTable(&b, "代理访问 Top（按代理次数）", rd.TopProxy, loc)
 	writeHostTable(&b, "直连访问 Top（按直连次数）", rd.TopDirect, loc)
+	writeHostTable(&b, "禁止访问 Top（按拦截次数）", rd.TopBlock, loc)
 	writeHostTable(&b, "域名/主机总排行 Top（按总次数）", rd.TopHosts, loc)
 
 	fmt.Fprintf(&b, "## 错误统计\n\n")

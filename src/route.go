@@ -408,6 +408,120 @@ func restartXray() error {
 	return startXray()
 }
 
+// ruleMembership 记录 direct/proxy/block 路由规则中已配置的域名与 IP。
+type ruleMembership struct {
+	domains map[string][]string
+	nets    []ruleNet
+}
+
+type ruleNet struct {
+	ipnet *net.IPNet
+	tag   string
+}
+
+func loadRuleMembership(path string) ruleMembership {
+	m := ruleMembership{domains: map[string][]string{}}
+	cfg, _, err := loadXrayConfig(path)
+	if err != nil {
+		return m
+	}
+	rules, err := xrayRules(cfg)
+	if err != nil {
+		return m
+	}
+	for _, item := range rules {
+		rule, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		tag, _ := rule["outboundTag"].(string)
+		if tag != "direct" && tag != "proxy" && tag != "block" {
+			continue
+		}
+		if list, ok := rule["domain"].([]any); ok {
+			for _, v := range list {
+				s, _ := v.(string)
+				s = strings.TrimPrefix(s, "domain:")
+				s = strings.TrimPrefix(s, "full:")
+				s = strings.ToLower(strings.TrimSpace(s))
+				if s == "" {
+					continue
+				}
+				m.domains[s] = appendUniqueTag(m.domains[s], tag)
+			}
+		}
+		if list, ok := rule["ip"].([]any); ok {
+			for _, v := range list {
+				s, _ := v.(string)
+				if _, ipnet, err := net.ParseCIDR(s); err == nil {
+					m.nets = append(m.nets, ruleNet{ipnet: ipnet, tag: tag})
+				}
+			}
+		}
+	}
+	return m
+}
+
+// tags 返回主机命中的出口 tag：域名按自身及子域名匹配，IP 按 CIDR 匹配。
+func (m ruleMembership) tags(host string) []string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	var out []string
+	for suffix, tags := range m.domains {
+		if h == suffix || strings.HasSuffix(h, "."+suffix) {
+			out = appendUniqueTag(out, tags...)
+		}
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		for _, rn := range m.nets {
+			if rn.ipnet.Contains(ip) {
+				out = appendUniqueTag(out, rn.tag)
+			}
+		}
+	}
+	return out
+}
+
+func appendUniqueTag(list []string, tags ...string) []string {
+	for _, t := range tags {
+		found := false
+		for _, e := range list {
+			if e == t {
+				found = true
+				break
+			}
+		}
+		if !found {
+			list = append(list, t)
+		}
+	}
+	return list
+}
+
+func hasTag(tags []string, tag string) bool {
+	for _, t := range tags {
+		if t == tag {
+			return true
+		}
+	}
+	return false
+}
+
+// markHostRules 标记每个主机已存在于哪些出口规则中，用于页面按钮置灰。
+func markHostRules(rd *ReportData, path string) {
+	if path == "" {
+		path = xrayConfigPath
+	}
+	m := loadRuleMembership(path)
+	if len(m.domains) == 0 && len(m.nets) == 0 {
+		return
+	}
+	for _, list := range [][]HostStat{rd.TopProxy, rd.TopDirect, rd.TopBlock, rd.TopHosts} {
+		for i := range list {
+			list[i].Tags = m.tags(list[i].Host)
+		}
+	}
+}
+
 func cmdRoute(tag, cmdName string, args []string) error {
 	o, err := parseOpts(cmdName, args)
 	if err != nil {

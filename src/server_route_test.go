@@ -53,6 +53,30 @@ func TestHandleRouteAddDomain(t *testing.T) {
 	}
 }
 
+func TestHandleRouteAddBlock(t *testing.T) {
+	s, path := newRouteTestServer(t)
+	code, resp := postRoute(t, s, `{"target":"ads.example.com","tag":"block"}`)
+	if code != http.StatusOK || resp["ok"] != true || resp["changed"] != true {
+		t.Fatalf("禁止连接失败: code=%d resp=%v", code, resp)
+	}
+	if msg, _ := resp["message"].(string); !strings.Contains(msg, "禁止连接") {
+		t.Errorf("提示未包含禁止连接: %v", resp["message"])
+	}
+	raw, _ := os.ReadFile(path)
+	if !strings.Contains(string(raw), "domain:ads.example.com") {
+		t.Errorf("配置未写入域名: %s", raw)
+	}
+	cfg, _, err := loadXrayConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, _ := xrayRules(cfg)
+	top, _ := rules[0].(map[string]any)
+	if tag, _ := top["outboundTag"].(string); tag != "block" {
+		t.Errorf("置顶规则 outboundTag = %v, want block", top["outboundTag"])
+	}
+}
+
 func TestHandleRouteRejectsBadInput(t *testing.T) {
 	s, _ := newRouteTestServer(t)
 	if code, _ := postRoute(t, s, `{"target":"example.com","tag":"other"}`); code != http.StatusBadRequest {

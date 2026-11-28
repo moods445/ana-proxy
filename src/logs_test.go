@@ -32,26 +32,27 @@ func TestParseInfoLine(t *testing.T) {
 	loc := testLoc()
 	lines := []struct {
 		line     string
+		client   string
 		host     string
 		kind     string
 		inbound  string
 		outbound string
 	}{
-		{"2026/08/05 08:35:42.584518 from 192.168.0.18:53314 accepted //www.google.com:443 [http -> proxy]", "www.google.com", "domain", "http", "proxy"},
-		{"2026/08/05 08:35:42.602530 from 192.168.0.18:53315 accepted //www.doubao.com:443 [http -> direct]", "www.doubao.com", "domain", "http", "direct"},
-		{"2026/08/05 08:35:44.479035 from 192.168.0.18:53317 accepted //zhihu-web-analytics.zhihu.com:443 [http -> block]", "zhihu-web-analytics.zhihu.com", "domain", "http", "block"},
-		{"2026/08/05 08:35:42.603734 from DNS accepted udp:223.5.5.5:53 [xray.system.9f5015d7 -> direct]", "223.5.5.5", "ip", "dns", "direct"},
-		{"2026/08/05 08:36:10.820629 from tcp:192.168.0.18:53335 accepted tcp:mqtt-web.zhihu.com:443 [socks -> direct]", "mqtt-web.zhihu.com", "domain", "socks", "direct"},
-		{"2026/08/05 08:35:54.044211 from 192.168.0.102:49136 accepted http://localhost:4533/ping [http -> direct]", "localhost", "domain", "http", "direct"},
+		{"2026/08/05 08:35:42.584518 from 192.168.0.18:53314 accepted //www.google.com:443 [http -> proxy]", "192.168.0.18", "www.google.com", "domain", "http", "proxy"},
+		{"2026/08/05 08:35:42.602530 from 192.168.0.18:53315 accepted //www.doubao.com:443 [http -> direct]", "192.168.0.18", "www.doubao.com", "domain", "http", "direct"},
+		{"2026/08/05 08:35:44.479035 from 192.168.0.18:53317 accepted //zhihu-web-analytics.zhihu.com:443 [http -> block]", "192.168.0.18", "zhihu-web-analytics.zhihu.com", "domain", "http", "block"},
+		{"2026/08/05 08:35:42.603734 from DNS accepted udp:223.5.5.5:53 [xray.system.9f5015d7 -> direct]", "", "223.5.5.5", "ip", "dns", "direct"},
+		{"2026/08/05 08:36:10.820629 from tcp:192.168.0.18:53335 accepted tcp:mqtt-web.zhihu.com:443 [socks -> direct]", "192.168.0.18", "mqtt-web.zhihu.com", "domain", "socks", "direct"},
+		{"2026/08/05 08:35:54.044211 from 192.168.0.102:49136 accepted http://localhost:4533/ping [http -> direct]", "192.168.0.102", "localhost", "domain", "http", "direct"},
 	}
 	for _, c := range lines {
 		rec, ok := parseInfoLine(c.line, loc)
 		if !ok {
 			t.Fatalf("解析失败: %s", c.line)
 		}
-		if rec.Host != c.host || rec.Kind != c.kind || rec.Inbound != c.inbound || rec.Outbound != c.outbound {
-			t.Errorf("解析 %q => %+v, want host=%s kind=%s inbound=%s outbound=%s",
-				c.line, rec, c.host, c.kind, c.inbound, c.outbound)
+		if rec.Client != c.client || rec.Host != c.host || rec.Kind != c.kind || rec.Inbound != c.inbound || rec.Outbound != c.outbound {
+			t.Errorf("解析 %q => %+v, want client=%s host=%s kind=%s inbound=%s outbound=%s",
+				c.line, rec, c.client, c.host, c.kind, c.inbound, c.outbound)
 		}
 	}
 	if _, ok := parseInfoLine("not a log line", loc); ok {
@@ -241,6 +242,50 @@ func TestPruneAfterAppendNoDoubleCount(t *testing.T) {
 	data, _ := os.ReadFile(path)
 	if strings.Contains(string(data), "old.example.com") {
 		t.Error("旧日志未清理")
+	}
+}
+
+func TestHostClientStats(t *testing.T) {
+	loc := testLoc()
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, loc)
+	dir := t.TempDir()
+	writeLines(t, filepath.Join(dir, "info.log"), []string{
+		"2026/11/28 10:00:00.000000 from 192.168.0.18:1 accepted //a.example.com:443 [http -> proxy]",
+		"2026/11/28 10:01:00.000000 from 192.168.0.18:2 accepted //a.example.com:443 [http -> proxy]",
+		"2026/11/28 10:02:00.000000 from 192.168.0.102:3 accepted //a.example.com:443 [http -> proxy]",
+		"2026/11/28 10:03:00.000000 from 192.168.0.18:4 accepted //b.example.com:443 [http -> direct]",
+		"2026/11/28 10:04:00.000000 from DNS accepted udp:223.5.5.5:53 [xray.system.1 -> direct]",
+	})
+	store, err := openStore(filepath.Join(dir, "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := newAnalyzer(store, dir, loc, false).Analyze(3*24*time.Hour, false, now); err != nil {
+		t.Fatal(err)
+	}
+
+	proxyClients, err := store.HostClients(0, "proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := proxyClients["a.example.com"]
+	if len(got) != 2 || got[0].Client != "192.168.0.18" || got[0].Count != 2 || got[1].Client != "192.168.0.102" {
+		t.Errorf("a.example.com 发起 IP 聚合异常: %+v", got)
+	}
+	directClients, err := store.HostClients(0, "direct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := directClients["b.example.com"]; len(got) != 1 || got[0].Client != "192.168.0.18" {
+		t.Errorf("b.example.com 发起 IP 聚合异常: %+v", got)
+	}
+	all, err := store.HostClients(0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := all["223.5.5.5"]; ok {
+		t.Error("DNS 查询等无来源 IP 的记录不应计入发起 IP")
 	}
 }
 

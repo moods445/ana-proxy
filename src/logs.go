@@ -96,6 +96,7 @@ func hostKind(host string) string {
 type InfoRec struct {
 	Sec      int64
 	Hour     int64
+	Client   string // 发起请求的 IP，无法识别（如 DNS 查询）时为空
 	Host     string
 	Kind     string
 	Inbound  string
@@ -113,6 +114,7 @@ func parseInfoLine(line string, loc *time.Location) (InfoRec, bool) {
 	if i < 0 {
 		return InfoRec{}, false
 	}
+	client := parseClientIP(line[:i])
 	rest := line[i+len(marker):]
 	j := strings.LastIndexByte(rest, '[')
 	if j < 0 || !strings.HasSuffix(rest, "]") {
@@ -146,11 +148,27 @@ func parseInfoLine(line string, loc *time.Location) (InfoRec, bool) {
 	return InfoRec{
 		Sec:      sec,
 		Hour:     sec - sec%3600,
+		Client:   client,
 		Host:     host,
 		Kind:     hostKind(host),
 		Inbound:  inbound,
 		Outbound: out,
 	}, true
+}
+
+// parseClientIP 从 "时间 from <来源> " 中提取发起请求的 IP。
+// 来源可能为 192.168.0.18:53314、tcp:192.168.0.18:53335、[2001:db8::1]:443，DNS 查询则无法识别。
+func parseClientIP(head string) string {
+	const marker = " from "
+	i := strings.LastIndex(head, marker)
+	if i < 0 {
+		return ""
+	}
+	host, _ := splitDest(strings.TrimSpace(head[i+len(marker):]))
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	return ""
 }
 
 // ErrRec 一条错误日志的解析结果。

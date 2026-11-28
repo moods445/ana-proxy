@@ -42,6 +42,14 @@ CREATE TABLE IF NOT EXISTS hour_error (
 	cnt INTEGER NOT NULL,
 	PRIMARY KEY (hour, level, category, message)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS hour_host_client (
+	hour INTEGER NOT NULL,
+	host TEXT NOT NULL,
+	client TEXT NOT NULL,
+	outbound TEXT NOT NULL,
+	cnt INTEGER NOT NULL,
+	PRIMARY KEY (hour, host, client, outbound)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS runs (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	started_at INTEGER NOT NULL,
@@ -180,6 +188,13 @@ type errKey struct {
 	Message  string
 }
 
+type hostClientKey struct {
+	Hour     int64
+	Host     string
+	Client   string
+	Outbound string
+}
+
 func (s *Store) upsertHosts(tx *sql.Tx, rows map[hostKey]int64) error {
 	if len(rows) == 0 {
 		return nil
@@ -212,6 +227,26 @@ func (s *Store) upsertErrors(tx *sql.Tx, rows map[errKey]int64) error {
 	defer stmt.Close()
 	for k, n := range rows {
 		if _, err := stmt.Exec(k.Hour, k.Level, k.Category, k.Message, n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// upsertHostClients 写入「主机 + 发起请求 IP」的聚合。
+func (s *Store) upsertHostClients(tx *sql.Tx, rows map[hostClientKey]int64) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	stmt, err := tx.Prepare(`INSERT INTO hour_host_client(hour,host,client,outbound,cnt)
+		VALUES(?,?,?,?,?)
+		ON CONFLICT(hour,host,client,outbound) DO UPDATE SET cnt=cnt+excluded.cnt`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for k, n := range rows {
+		if _, err := stmt.Exec(k.Hour, k.Host, k.Client, k.Outbound, n); err != nil {
 			return err
 		}
 	}
@@ -273,12 +308,19 @@ type Counts struct {
 
 // HostStat 单个主机的统计。
 type HostStat struct {
-	Host   string `json:"host"`
-	Kind   string `json:"kind"`
-	Total  int64  `json:"total"`
-	Proxy  int64  `json:"proxy"`
-	Direct int64  `json:"direct"`
-	Block  int64  `json:"block"`
+	Host    string        `json:"host"`
+	Kind    string        `json:"kind"`
+	Total   int64         `json:"total"`
+	Proxy   int64         `json:"proxy"`
+	Direct  int64         `json:"direct"`
+	Block   int64         `json:"block"`
+	Clients []ClientCount `json:"clients,omitempty"`
+}
+
+// ClientCount 单个发起请求 IP 的次数。
+type ClientCount struct {
+	Client string `json:"client"`
+	Count  int64  `json:"count"`
 }
 
 // ErrStat 错误消息统计。
@@ -317,11 +359,8 @@ func (s *Store) Summary(startHour int64) (Counts, error) {
 	return c, err
 }
 
-// TopHosts 返回排序后的主机统计，sortBy 可选 total/proxy/direct/block。
+// TopHosts 返回排序后的主机统计，sortBy 可选 total/proxy/direct/block；limit<=0 表示不限制条数。
 func (s *Store) TopHosts(startHour int64, sortBy string, limit int) ([]HostStat, error) {
-	if limit <= 0 {
-		limit = 20
-	}
 	order := "total"
 	switch sortBy {
 	case "proxy", "direct", "block", "total":
@@ -335,8 +374,13 @@ func (s *Store) TopHosts(startHour int64, sortBy string, limit int) ([]HostStat,
 		SUM(CASE WHEN outbound='block'  THEN cnt ELSE 0 END) AS block
 		FROM hour_host WHERE hour>=?
 		GROUP BY host, kind
-		ORDER BY %s DESC, total DESC LIMIT ?`, order)
-	rows, err := s.db.Query(q, startHour, limit)
+		ORDER BY %s DESC, total DESC`, order)
+	args := []any{startHour}
+	if limit > 0 {
+		q += " LIMIT ?"
+		args = append(args, limit)
+	}
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -348,6 +392,33 @@ func (s *Store) TopHosts(startHour int64, sortBy string, limit int) ([]HostStat,
 			return nil, err
 		}
 		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// HostClients 返回每个主机的发起请求 IP 列表（按次数降序）。
+// outbound 为空表示不区分出口，否则只统计 proxy/direct/block 中对应的一种。
+func (s *Store) HostClients(startHour int64, outbound string) (map[string][]ClientCount, error) {
+	q := `SELECT host, client, SUM(cnt) AS n FROM hour_host_client WHERE hour>=?`
+	args := []any{startHour}
+	if outbound != "" {
+		q += " AND outbound=?"
+		args = append(args, outbound)
+	}
+	q += " GROUP BY host, client ORDER BY host, n DESC, client ASC"
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string][]ClientCount)
+	for rows.Next() {
+		var host string
+		var c ClientCount
+		if err := rows.Scan(&host, &c.Client, &c.Count); err != nil {
+			return nil, err
+		}
+		out[host] = append(out[host], c)
 	}
 	return out, rows.Err()
 }

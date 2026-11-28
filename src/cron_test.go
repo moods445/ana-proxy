@@ -28,6 +28,21 @@ func TestIsOurCronLine(t *testing.T) {
 	}
 }
 
+func TestParseServicePort(t *testing.T) {
+	content := `start_service() {
+	procd_set_param command /root/xray/ana-proxy serve -f -q -p 23456 -L /tmp/xray -i 60
+}`
+	if got := parseServicePort(content); got != 23456 {
+		t.Errorf("端口 = %d, want 23456", got)
+	}
+	if got := parseServicePort("no port here"); got != 0 {
+		t.Errorf("无端口应返回 0, 实际 %d", got)
+	}
+	if got := parseServicePort("-p abc"); got != 0 {
+		t.Errorf("非法端口应返回 0, 实际 %d", got)
+	}
+}
+
 func TestShellQuote(t *testing.T) {
 	if got := shellQuote("/root/xray/ana-proxy"); got != "/root/xray/ana-proxy" {
 		t.Errorf("普通路径不应加引号: %s", got)

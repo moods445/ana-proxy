@@ -13,7 +13,27 @@ const defaultConfigPath = "/root/xray/ana-proxy.conf"
 
 // Config 持久化配置，存放在 /root/xray/ana-proxy.conf，重启后仍然生效。
 type Config struct {
-	Timezone string // 显示时区，如 UTC+8、UTC、local、auto（auto 表示跟随日志时区）
+	Timezone  string // 显示时区，如 UTC+8、UTC、local、auto（auto 表示跟随日志时区）
+	AutoPrune *bool  // 是否在每次统计后自动清理过期日志，nil 表示默认关闭
+}
+
+// autoPruneEnabled 返回是否开启自动清理，未配置时默认关闭。
+func autoPruneEnabled(c Config) bool {
+	if c.AutoPrune == nil {
+		return false
+	}
+	return *c.AutoPrune
+}
+
+func parseConfigBool(s string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "true", "on", "yes", "enable", "enabled":
+		return true, true
+	case "0", "false", "off", "no", "disable", "disabled":
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 func loadConfig(path string) Config {
@@ -33,8 +53,13 @@ func loadConfig(path string) Config {
 		if !ok {
 			continue
 		}
-		if strings.TrimSpace(k) == "timezone" {
+		switch strings.TrimSpace(k) {
+		case "timezone":
 			c.Timezone = strings.TrimSpace(v)
+		case "auto_prune":
+			if b, ok := parseConfigBool(v); ok {
+				c.AutoPrune = &b
+			}
 		}
 	}
 	return c
@@ -45,6 +70,13 @@ func saveConfig(path string, c Config) error {
 	b.WriteString("# ana-proxy 配置\n")
 	if c.Timezone != "" {
 		b.WriteString("timezone=" + c.Timezone + "\n")
+	}
+	if c.AutoPrune != nil {
+		v := "0"
+		if *c.AutoPrune {
+			v = "1"
+		}
+		b.WriteString("auto_prune=" + v + "\n")
 	}
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {

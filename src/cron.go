@@ -88,6 +88,13 @@ func cmdInstall(args []string) error {
 	if err != nil {
 		return fmt.Errorf("获取程序路径失败: %w", err)
 	}
+	// 未指定 -p 时沿用已安装服务的端口，保证重新部署后访问地址不变。
+	port := o.port
+	if !o.portSet {
+		if p := servicePort(); p > 0 {
+			port = p
+		}
+	}
 	script := fmt.Sprintf(`#!/bin/sh /etc/rc.common
 
 USE_PROCD=1
@@ -95,13 +102,13 @@ START=95
 
 start_service() {
 	procd_open_instance
-	procd_set_param command %s serve -q -p %d -L %s -b %s -c %s -r %d -d %d -l %d -i %d
+	procd_set_param command %s serve -f -q -p %d -L %s -b %s -c %s -r %d -d %d -l %d -i %d
 	procd_set_param respawn
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
 }
-`, shellQuote(exe), o.port, shellQuote(o.logDir), shellQuote(o.dbPath), shellQuote(o.config),
+`, shellQuote(exe), port, shellQuote(o.logDir), shellQuote(o.dbPath), shellQuote(o.config),
 		o.retention, o.days, o.limit, o.interval)
 	if err := os.WriteFile(initScriptPath, []byte(script), 0o755); err != nil {
 		return err
@@ -123,7 +130,7 @@ start_service() {
 	}
 	if !o.quiet {
 		fmt.Printf("已安装自启动服务: %s\n", initScriptPath)
-		fmt.Printf("浏览器访问: http://%s:%d/\n", lanIP(), o.port)
+		fmt.Printf("浏览器访问: http://%s:%d/\n", lanIP(), port)
 		fmt.Printf("每 %d 分钟自动统计一次，重启后自动启动\n", o.interval)
 	}
 	return nil
@@ -166,7 +173,12 @@ func servicePort() int {
 	if err != nil {
 		return 0
 	}
-	fields := strings.Fields(string(b))
+	return parseServicePort(string(b))
+}
+
+// parseServicePort 从服务脚本内容中解析 -p 端口。
+func parseServicePort(content string) int {
+	fields := strings.Fields(content)
 	for i, f := range fields {
 		if f == "-p" && i+1 < len(fields) {
 			if n, err := strconv.Atoi(fields[i+1]); err == nil {
@@ -177,9 +189,14 @@ func servicePort() int {
 	return 0
 }
 
-func statusPort(o *opts) int {
-	if p := servicePort(); p > 0 {
-		return p
+// serviceState 返回网页服务地址与运行状态：优先运行中实例的实际端口，其次 procd 脚本中的端口。
+func serviceState(o *opts) (st runtimeState, running bool, url string) {
+	if live, ok := liveRuntimeState(o.dbPath); ok {
+		return live, true, fmt.Sprintf("http://%s:%d/", lanIP(), live.Port)
 	}
-	return o.port
+	if p := servicePort(); p > 0 {
+		url = fmt.Sprintf("http://%s:%d/", lanIP(), p)
+		return runtimeState{Port: p}, portListening(p), url
+	}
+	return runtimeState{}, false, ""
 }

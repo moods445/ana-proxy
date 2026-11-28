@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,33 +61,66 @@ func outboundExists(cfg map[string]any, tag string) bool {
 	return false
 }
 
-// normalizeDomain 将用户输入规范为域名，返回用于 Xray 的 domain: 条目。
-func normalizeDomain(s string) (string, error) {
+// normalizeTarget 将用户输入规范为 Xray 规则条目，返回规则字段名（domain/ip）与条目值。
+func normalizeTarget(s string) (field, entry string, err error) {
 	d := strings.TrimSpace(strings.ToLower(s))
 	if i := strings.Index(d, "://"); i >= 0 {
 		d = d[i+3:]
 	}
 	d = strings.TrimPrefix(d, "//")
+	if strings.HasPrefix(d, "[") {
+		if j := strings.IndexByte(d, ']'); j > 0 {
+			d = d[1:j]
+		}
+	}
+	// CIDR 需要在去掉路径前判断，避免 "/24" 被当作路径截断。
+	if _, ipnet, err := net.ParseCIDR(d); err == nil {
+		return "ip", ipnet.String(), nil
+	}
 	if i := strings.IndexAny(d, "/?#"); i >= 0 {
 		d = d[:i]
 	}
 	d = strings.TrimSuffix(d, ".")
+	if ip := net.ParseIP(d); ip != nil {
+		return "ip", ipEntry(ip), nil
+	}
+	// 兼容 host:port 形式；仅当端口为数字时才截断，避免误伤 domain: 前缀。
+	if h, p, ok := strings.Cut(d, ":"); ok && p != "" {
+		if n, err := strconv.Atoi(p); err == nil && n >= 0 && n <= 65535 {
+			if ip := net.ParseIP(h); ip != nil {
+				return "ip", ipEntry(ip), nil
+			}
+			d = h
+		}
+	}
 	d = strings.TrimPrefix(d, "domain:")
 	if d == "" {
-		return "", fmt.Errorf("域名不能为空")
+		return "", "", fmt.Errorf("域名或 IP 不能为空")
 	}
 	for _, r := range d {
-		if r <= ' ' || r == '"' || r == '\\' || r == '\'' || r == '|' {
-			return "", fmt.Errorf("域名包含非法字符: %s", s)
+		if r <= ' ' || r == '"' || r == '\\' || r == '\'' || r == '|' || r == ':' {
+			return "", "", fmt.Errorf("域名包含非法字符: %s", s)
 		}
 	}
 	if !strings.Contains(d, ".") && d != "localhost" {
-		return "", fmt.Errorf("不是有效域名: %s", s)
+		return "", "", fmt.Errorf("不是有效域名或 IP: %s", s)
 	}
-	return "domain:" + d, nil
+	return "domain", "domain:" + d, nil
 }
 
-func isManagedRule(r map[string]any, tag string) bool {
+func ipEntry(ip net.IP) string {
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String() + "/32"
+	}
+	return ip.String() + "/128"
+}
+
+func isIPEntry(s string) bool {
+	_, _, err := net.ParseCIDR(s)
+	return err == nil
+}
+
+func isManagedRule(r map[string]any, tag, field string) bool {
 	if len(r) != 3 {
 		return false
 	}
@@ -96,21 +130,55 @@ func isManagedRule(r map[string]any, tag string) bool {
 	if ot, _ := r["outboundTag"].(string); ot != tag {
 		return false
 	}
-	domains, ok := r["domain"].([]any)
-	if !ok || len(domains) == 0 {
+	items, ok := r[field].([]any)
+	if !ok || len(items) == 0 {
 		return false
 	}
-	for _, d := range domains {
-		s, ok := d.(string)
-		if !ok || !strings.HasPrefix(s, "domain:") {
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok {
+			return false
+		}
+		if field == "domain" {
+			if !strings.HasPrefix(s, "domain:") {
+				return false
+			}
+		} else if !isIPEntry(s) {
 			return false
 		}
 	}
 	return true
 }
 
-// removeDomainFromRules 删除所有规则中的指定域名，返回是否删除过。
-func removeDomainFromRules(rules []any, entry string) ([]any, bool) {
+func containsEntry(list []any, entry string) bool {
+	for _, item := range list {
+		if s, ok := item.(string); ok && s == entry {
+			return true
+		}
+	}
+	return false
+}
+
+// countEntry 统计该条目在所有规则指定字段中出现的次数。
+func countEntry(rules []any, field, entry string) int {
+	n := 0
+	for _, item := range rules {
+		rule, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		list, _ := rule[field].([]any)
+		for _, v := range list {
+			if s, ok := v.(string); ok && s == entry {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// removeEntryFromRules 删除所有规则指定字段中的条目，返回是否删除过。
+func removeEntryFromRules(rules []any, field, entry string) ([]any, bool) {
 	var out []any
 	removed := false
 	for _, item := range rules {
@@ -119,31 +187,31 @@ func removeDomainFromRules(rules []any, entry string) ([]any, bool) {
 			out = append(out, item)
 			continue
 		}
-		domains, ok := rule["domain"].([]any)
+		list, ok := rule[field].([]any)
 		if !ok {
 			out = append(out, item)
 			continue
 		}
-		kept := make([]any, 0, len(domains))
-		for _, d := range domains {
-			if s, ok := d.(string); ok && s == entry {
+		kept := make([]any, 0, len(list))
+		for _, v := range list {
+			if s, ok := v.(string); ok && s == entry {
 				removed = true
 				continue
 			}
-			kept = append(kept, d)
+			kept = append(kept, v)
 		}
-		if len(kept) == len(domains) {
+		if len(kept) == len(list) {
 			out = append(out, item)
 			continue
 		}
 		if len(kept) == 0 {
-			delete(rule, "domain")
+			delete(rule, field)
 			if onlyRouteKeys(rule) {
 				removed = true
 				continue // 空规则会导致所有流量命中，直接移除
 			}
 		} else {
-			rule["domain"] = kept
+			rule[field] = kept
 		}
 		out = append(out, rule)
 	}
@@ -160,15 +228,15 @@ func onlyRouteKeys(rule map[string]any) bool {
 	return true
 }
 
-// applyDomainRule 将域名加入 direct/proxy 规则（remove=true 时移除）。
+// applyDomainRule 将域名或 IP 加入 direct/proxy 规则（remove=true 时移除）。
 // 返回配置是否需要写回。
-func applyDomainRule(cfg map[string]any, domain, tag string, remove bool) (bool, error) {
-	if !outboundExists(cfg, tag) {
-		return false, fmt.Errorf("配置中不存在 outboundTag=%s", tag)
-	}
-	entry, err := normalizeDomain(domain)
+func applyDomainRule(cfg map[string]any, target, tag string, remove bool) (bool, error) {
+	field, entry, err := normalizeTarget(target)
 	if err != nil {
 		return false, err
+	}
+	if !outboundExists(cfg, tag) {
+		return false, fmt.Errorf("配置中不存在 outboundTag=%s", tag)
 	}
 	rules, err := xrayRules(cfg)
 	if err != nil {
@@ -176,7 +244,7 @@ func applyDomainRule(cfg map[string]any, domain, tag string, remove bool) (bool,
 	}
 
 	if remove {
-		newRules, removed := removeDomainFromRules(rules, entry)
+		newRules, removed := removeEntryFromRules(rules, field, entry)
 		if !removed {
 			return false, nil
 		}
@@ -184,21 +252,30 @@ func applyDomainRule(cfg map[string]any, domain, tag string, remove bool) (bool,
 		return true, nil
 	}
 
-	// 先清理其它规则中的同名条目，避免冲突。
-	rules, _ = removeDomainFromRules(rules, entry)
-	// 确保置顶规则（最高优先级）包含该域名。
+	// 已在置顶的同类型规则中且无重复，无需修改。
 	if len(rules) > 0 {
-		if top, ok := rules[0].(map[string]any); ok && isManagedRule(top, tag) {
-			domains := top["domain"].([]any)
-			domains = append(domains, entry)
-			top["domain"] = domains
+		if top, ok := rules[0].(map[string]any); ok && isManagedRule(top, tag, field) {
+			if containsEntry(top[field].([]any), entry) && countEntry(rules, field, entry) == 1 {
+				return false, nil
+			}
+		}
+	}
+
+	// 先清理其它规则中的同名条目，避免冲突。
+	rules, _ = removeEntryFromRules(rules, field, entry)
+	// 确保置顶规则（最高优先级）包含该条目。
+	if len(rules) > 0 {
+		if top, ok := rules[0].(map[string]any); ok && isManagedRule(top, tag, field) {
+			list := top[field].([]any)
+			list = append(list, entry)
+			top[field] = list
 			setRules(cfg, rules)
 			return true, nil
 		}
 	}
 	newRule := map[string]any{
 		"type":        "field",
-		"domain":      []any{entry},
+		field:         []any{entry},
 		"outboundTag": tag,
 	}
 	setRules(cfg, append([]any{newRule}, rules...))
@@ -225,6 +302,11 @@ func writeXrayConfig(path string, cfg map[string]any) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+func xrayBinaryExists() bool {
+	_, err := os.Stat(xrayBinaryPath)
+	return err == nil
 }
 
 func testXrayConfig(cfgPath string) error {
@@ -346,7 +428,7 @@ func cmdRoute(tag, cmdName string, args []string) error {
 	if tag == "proxy" {
 		label = "代理"
 	}
-	entry, _ := normalizeDomain(o.domain)
+	_, entry, _ := normalizeTarget(o.domain)
 	name := strings.TrimPrefix(entry, "domain:")
 	if !changed {
 		if o.remove {

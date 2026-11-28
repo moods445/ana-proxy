@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -94,6 +95,68 @@ func TestApplyDomainRule(t *testing.T) {
 	}
 }
 
+func TestNormalizeTarget(t *testing.T) {
+	cases := []struct{ in, field, entry string }{
+		{"https://Example.com/path", "domain", "domain:example.com"},
+		{"domain:example.com", "domain", "domain:example.com"},
+		{"example.com:443", "domain", "domain:example.com"},
+		{"1.2.3.4", "ip", "1.2.3.4/32"},
+		{"1.2.3.4:443", "ip", "1.2.3.4/32"},
+		{"1.2.3.0/24", "ip", "1.2.3.0/24"},
+		{"[2001:db8::1]:443", "ip", "2001:db8::1/128"},
+		{"2001:db8::1", "ip", "2001:db8::1/128"},
+	}
+	for _, c := range cases {
+		field, entry, err := normalizeTarget(c.in)
+		if err != nil || field != c.field || entry != c.entry {
+			t.Errorf("normalizeTarget(%q) = (%q,%q,%v), 期望 (%q,%q)", c.in, field, entry, err, c.field, c.entry)
+		}
+	}
+	for _, in := range []string{"", "bad domain", "notdomain"} {
+		if _, _, err := normalizeTarget(in); err == nil {
+			t.Errorf("normalizeTarget(%q) 应报错", in)
+		}
+	}
+}
+
+func TestApplyIPRule(t *testing.T) {
+	cfg := sampleXrayConfig()
+	changed, err := applyDomainRule(cfg, "1.2.3.4", "proxy", false)
+	if err != nil || !changed {
+		t.Fatalf("添加 IP 代理失败: changed=%v err=%v", changed, err)
+	}
+	rules, _ := xrayRules(cfg)
+	top := rules[0].(map[string]any)
+	if ip, _ := top["ip"].([]any); len(ip) != 1 || ip[0] != "1.2.3.4/32" {
+		t.Errorf("IP 置顶规则 = %v", top["ip"])
+	}
+
+	// 重复添加不产生变更
+	changed, err = applyDomainRule(cfg, "1.2.3.4", "proxy", false)
+	if err != nil || changed {
+		t.Errorf("重复添加 changed=%v err=%v", changed, err)
+	}
+
+	changed, err = applyDomainRule(cfg, "https://[2001:db8::1]/path", "direct", false)
+	if err != nil || !changed {
+		t.Fatalf("添加 IPv6 失败: %v", err)
+	}
+	rules, _ = xrayRules(cfg)
+	top = rules[0].(map[string]any)
+	if ip, _ := top["ip"].([]any); len(ip) != 1 || ip[0] != "2001:db8::1/128" {
+		t.Errorf("IPv6 置顶规则 = %v", top["ip"])
+	}
+
+	changed, err = applyDomainRule(cfg, "1.2.3.4", "proxy", true)
+	if err != nil || !changed {
+		t.Fatalf("移除 IP 失败: %v", err)
+	}
+	data, _ := json.Marshal(cfg)
+	if strings.Contains(string(data), "1.2.3.4") {
+		t.Errorf("移除后仍存在 IP: %s", data)
+	}
+}
+
 func TestOnlyRouteKeysRuleRemoved(t *testing.T) {
 	cfg := map[string]any{
 		"outbounds": []any{map[string]any{"tag": "direct"}},
@@ -111,6 +174,11 @@ func TestOnlyRouteKeysRuleRemoved(t *testing.T) {
 }
 
 func TestRenderHTML(t *testing.T) {
+	var proxy []HostStat
+	for i := 0; i < 12; i++ {
+		proxy = append(proxy, HostStat{Host: fmt.Sprintf("p%d.com", i), Kind: "domain", Total: 12 - int64(i), Proxy: 12 - int64(i),
+			Clients: []ClientCount{{Client: "192.168.0.18", Count: int64(12 - i)}}})
+	}
 	rd := &ReportData{
 		GeneratedAt: 1700000000,
 		Days:        3,
@@ -122,7 +190,7 @@ func TestRenderHTML(t *testing.T) {
 		TopHosts: []HostStat{
 			{Host: "a.com", Kind: "domain", Total: 10, Proxy: 4, Direct: 5, Block: 1},
 		},
-		TopProxy:        []HostStat{{Host: "a.com", Kind: "domain", Total: 10, Proxy: 4, Direct: 5}},
+		TopProxy:        proxy,
 		TopDirect:       []HostStat{{Host: "a<b>.com", Kind: "domain", Total: 1, Direct: 1}},
 		ErrorCategories: []CatStat{{Category: "read_response", Count: 2}},
 		TopErrors:       []ErrStat{{Level: "Warning", Category: "read_response", Message: "<x>", Count: 2}},
@@ -132,13 +200,26 @@ func TestRenderHTML(t *testing.T) {
 	if !strings.HasPrefix(out, "<!DOCTYPE html>") || !strings.Contains(out, "</html>") {
 		t.Fatal("HTML 结构不完整")
 	}
-	if strings.Contains(out, "<script") {
-		t.Error("HTML 不应包含脚本")
-	}
 	if strings.Contains(out, "<x>") || strings.Contains(out, "a<b>") {
 		t.Error("HTML 未转义")
 	}
 	if !strings.Contains(out, "代理使用率") {
 		t.Error("缺少代理使用率")
+	}
+	if !strings.Contains(out, "id=\"toc\"") && !strings.Contains(out, "class=\"toc\"") {
+		t.Error("缺少右侧浮动目录")
+	}
+	if !strings.Contains(out, "/api/route") || !strings.Contains(out, "data-tag=\"direct\"") {
+		t.Error("缺少一键路由按钮")
+	}
+	// 12 条代理记录默认折叠后 2 条
+	if got := strings.Count(out, "class=\"extra\""); got != 2 {
+		t.Errorf("折叠行数 = %d, 期望 2", got)
+	}
+	if !strings.Contains(out, "展开全部（12）") {
+		t.Error("缺少展开按钮")
+	}
+	if !strings.Contains(out, "发起 IP") || !strings.Contains(out, "192.168.0.18") {
+		t.Error("直连/代理表格缺少发起 IP 列")
 	}
 }

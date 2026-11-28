@@ -25,24 +25,25 @@ const (
 
 // opts 全部命令的短参数集合。
 type opts struct {
-	logDir    string
-	dbPath    string
-	config    string
-	retention int
-	days      int
-	limit     int
-	interval  int
-	port      int
-	portSet   bool
-	typ       string
-	tzSpec    string
-	domain    string
-	noPrune   bool
-	quiet     bool
-	verbose   bool
-	json      bool
-	remove    bool
-	keep      bool
+	logDir     string
+	dbPath     string
+	config     string
+	retention  int
+	days       int
+	limit      int
+	interval   int
+	port       int
+	portSet    bool
+	typ        string
+	tzSpec     string
+	domain     string
+	noPrune    bool
+	quiet      bool
+	verbose    bool
+	json       bool
+	remove     bool
+	keep       bool
+	foreground bool
 }
 
 func (o *opts) register(fs *flag.FlagSet) {
@@ -60,6 +61,7 @@ func (o *opts) register(fs *flag.FlagSet) {
 	fs.BoolVar(&o.remove, "x", false, "移除域名规则（direct/proxy 命令）")
 	fs.BoolVar(&o.keep, "k", false, "不重启 Xray（direct/proxy 命令）")
 	fs.BoolVar(&o.noPrune, "n", false, "不清理日志（开发模式）")
+	fs.BoolVar(&o.foreground, "f", false, "前台运行，不进入后台（serve）")
 	fs.BoolVar(&o.quiet, "q", false, "安静模式，仅输出关键结果")
 	fs.BoolVar(&o.verbose, "v", false, "详细输出")
 	fs.BoolVar(&o.json, "j", false, "JSON 输出")
@@ -67,8 +69,8 @@ func (o *opts) register(fs *flag.FlagSet) {
 
 func main() {
 	if len(os.Args) < 2 {
-		// 默认：统计一次并启动内建 HTTP 服务
-		if err := cmdServe(nil, true); err != nil {
+		// 默认：未安装服务则提示安装，已安装则显示访问地址
+		if err := cmdDefault(); err != nil {
 			fmt.Fprintf(os.Stderr, "错误: %v\n", err)
 			os.Exit(1)
 		}
@@ -119,15 +121,43 @@ func main() {
 	}
 }
 
+// cmdDefault 无参数时的默认操作：未安装服务提示安装，已安装则显示访问地址。
+func cmdDefault() error {
+	o, err := parseOpts("ana-proxy", nil)
+	if err != nil {
+		return err
+	}
+	if !serviceInstalled() {
+		fmt.Println("ana-proxy 服务尚未安装。")
+		fmt.Println("请执行 ana-proxy install 安装并启动（开机自动运行网页服务）。")
+		return nil
+	}
+	runtime, running, url := serviceState(o)
+	if url == "" {
+		fmt.Println("ana-proxy 服务已安装，但未找到服务端口配置，可重新执行 ana-proxy install。")
+		return nil
+	}
+	if running {
+		fmt.Printf("ana-proxy 服务运行中，访问地址: %s\n", url)
+		if runtime.PID > 0 {
+			fmt.Printf("PID %d\n", runtime.PID)
+		}
+		return nil
+	}
+	fmt.Printf("ana-proxy 服务已安装但未运行，访问地址: %s\n", url)
+	fmt.Println("可执行 ana-proxy install 重新启动服务。")
+	return nil
+}
+
 func usage() {
 	fmt.Print(`ana-proxy ` + version + ` — Xray 日志统计分析
 
 用法:
-  ana-proxy                      默认：统计一次并启动网页服务
+  ana-proxy                      默认：已安装服务则显示访问地址，未安装则提示安装
   ana-proxy <命令> [短参数]
 
 命令:
-  serve    启动内建 HTTP 服务（动态网页报告）
+  serve    启动内建 HTTP 服务（动态网页报告，默认转入后台）
   once     立即分析一次
   run      常驻运行，按间隔分析（不启动网页）
   report   终端查看统计报告
@@ -158,13 +188,16 @@ func usage() {
   -k 不重启 Xray      配合 direct/proxy 使用
   -i 分析间隔分钟     默认 60
   -n 不清理日志       开发模式
+  -f 前台运行         不进入后台（serve）
   -j JSON 输出
   -q 安静模式
   -v 详细输出
 
 示例:
-  ana-proxy                      # 统计并启动 http://<局域网IP>:<随机端口>/
-  ana-proxy serve -p 9000        # 指定端口启动
+  ana-proxy                      # 未安装提示安装；已安装显示访问地址
+  ana-proxy install              # 安装开机自启服务
+  ana-proxy serve -p 9000        # 指定端口，后台启动
+  ana-proxy serve -f             # 前台运行（调试或 procd 托管）
   ana-proxy once -n              # 只统计，不删日志
   ana-proxy report -d 3 -l 30    # 终端查看最近三天 Top30
   ana-proxy domains -t proxy     # 代理域名排行
@@ -420,13 +453,17 @@ func cmdStatus(args []string) error {
 	if err != nil {
 		return err
 	}
+	runtime, running, url := serviceState(o)
 	if o.json {
 		payload := map[string]any{
 			"db_path":    o.dbPath,
 			"db_size":    store.SizeBytes(),
 			"log_dir":    o.logDir,
 			"service":    serviceInstalled(),
-			"url":        fmt.Sprintf("http://%s:%d/", lanIP(), statusPort(o)),
+			"running":    running,
+			"pid":        runtime.PID,
+			"port":       runtime.Port,
+			"url":        url,
 			"host_rows":  hostRows,
 			"error_rows": errRows,
 			"logs":       states,
@@ -439,10 +476,16 @@ func cmdStatus(args []string) error {
 	fmt.Printf("数据库: %s (%.1f MiB)\n", o.dbPath, float64(store.SizeBytes())/1024/1024)
 	fmt.Printf("日志目录: %s\n", o.logDir)
 	fmt.Printf("显示时区: %s（日志时区 %s，配置 %s）\n", dispLoc.String(), logLoc.String(), o.config)
-	if serviceInstalled() {
-		fmt.Printf("网页服务: 已安装，访问 http://%s:%d/\n", lanIP(), statusPort(o))
-	} else {
-		fmt.Printf("网页服务: 未安装（ana-proxy install 或前台运行 ana-proxy serve）\n")
+	switch {
+	case running && runtime.PID > 0:
+		fmt.Printf("网页服务: 运行中（PID %d，启动于 %s）%s\n", runtime.PID,
+			time.Unix(runtime.StartedAt, 0).In(dispLoc).Format("2006-01-02 15:04:05"), url)
+	case running:
+		fmt.Printf("网页服务: 运行中 %s（端口来自服务脚本，重启服务后可显示进程信息）\n", url)
+	case serviceInstalled():
+		fmt.Printf("网页服务: 已安装但未检测到运行中的进程（端口 %d），可重新执行 ana-proxy install\n", servicePort())
+	default:
+		fmt.Printf("网页服务: 未运行（ana-proxy serve 后台启动，ana-proxy install 开机自启）\n")
 	}
 	fmt.Printf("聚合记录: 访问 %s 条, 错误 %s 条\n", fmtNum(hostRows), fmtNum(errRows))
 	fmt.Println("读取进度:")

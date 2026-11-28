@@ -58,3 +58,30 @@ func TestConfigPersist(t *testing.T) {
 		t.Errorf("auto 偏移 = %d, want 0", off)
 	}
 }
+
+func TestAutoPruneConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ana-proxy.conf")
+	if autoPruneEnabled(loadConfig(path)) {
+		t.Error("未配置时应默认关闭自动清理")
+	}
+
+	off := false
+	if err := saveConfig(path, Config{Timezone: "UTC+8", AutoPrune: &off}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadConfig(path)
+	if autoPruneEnabled(cfg) {
+		t.Error("关闭后不应开启自动清理")
+	}
+	if cfg.Timezone != "UTC+8" {
+		t.Errorf("自动清理开关不应影响时区配置: %q", cfg.Timezone)
+	}
+
+	on := true
+	if err := saveConfig(path, Config{Timezone: cfg.Timezone, AutoPrune: &on}); err != nil {
+		t.Fatal(err)
+	}
+	if !autoPruneEnabled(loadConfig(path)) {
+		t.Error("开启后应返回开启")
+	}
+}

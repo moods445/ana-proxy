@@ -190,13 +190,14 @@ func (a *Analyzer) analyzeFile(path string, isError bool) (FileResult, error) {
 
 	reader := bufio.NewReaderSize(f, 1<<20)
 	hosts := make(map[hostKey]int64)
+	hostClients := make(map[hostClientKey]int64)
 	errs := make(map[errKey]int64)
 	var pending int64
 	var lastSec int64
 	var linesInBatch int
 
 	flush := func() error {
-		if len(hosts) == 0 && len(errs) == 0 && pending == 0 {
+		if len(hosts) == 0 && len(hostClients) == 0 && len(errs) == 0 && pending == 0 {
 			return nil
 		}
 		tx, err := a.store.db.Begin()
@@ -204,6 +205,10 @@ func (a *Analyzer) analyzeFile(path string, isError bool) (FileResult, error) {
 			return err
 		}
 		if err := a.store.upsertHosts(tx, hosts); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := a.store.upsertHostClients(tx, hostClients); err != nil {
 			tx.Rollback()
 			return err
 		}
@@ -231,6 +236,7 @@ func (a *Analyzer) analyzeFile(path string, isError bool) (FileResult, error) {
 		pending = 0
 		linesInBatch = 0
 		hosts = make(map[hostKey]int64)
+		hostClients = make(map[hostClientKey]int64)
 		errs = make(map[errKey]int64)
 		return nil
 	}
@@ -247,6 +253,9 @@ func (a *Analyzer) analyzeFile(path string, isError bool) (FileResult, error) {
 					if !(skipUntil > 0 && rec.Sec <= skipUntil) {
 						fr.ReadBytes += int64(len(line))
 						hosts[hostKey{Hour: rec.Hour, Host: rec.Host, Kind: rec.Kind, Inbound: rec.Inbound, Outbound: rec.Outbound}]++
+						if rec.Client != "" {
+							hostClients[hostClientKey{Hour: rec.Hour, Host: rec.Host, Client: rec.Client, Outbound: rec.Outbound}]++
+						}
 						switch rec.Outbound {
 						case "proxy":
 							fr.Proxy++
@@ -276,7 +285,7 @@ func (a *Analyzer) analyzeFile(path string, isError bool) (FileResult, error) {
 					}
 				}
 			}
-			if linesInBatch >= batchLines || len(hosts)+len(errs) > 50000 {
+			if linesInBatch >= batchLines || len(hosts)+len(hostClients)+len(errs) > 50000 {
 				if err := flush(); err != nil {
 					return fr, err
 				}

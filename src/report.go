@@ -26,6 +26,8 @@ type ReportData struct {
 	TopErrors       []ErrStat  `json:"top_errors"`
 	Hourly          []HourStat `json:"hourly"`
 	LastRun         *RunRecord `json:"last_run,omitempty"`
+	Retention       int        `json:"retention"`
+	AutoPrune       bool       `json:"auto_prune"`
 }
 
 func truncHour(t time.Time) int64 { return t.Unix() - t.Unix()%3600 }
@@ -54,14 +56,25 @@ func buildReport(s *Store, logDir string, days, limit int, now time.Time) (*Repo
 	if rd.TopHosts, err = s.TopHosts(startHour, "total", limit); err != nil {
 		return nil, err
 	}
-	if rd.TopProxy, err = s.TopHosts(startHour, "proxy", limit); err != nil {
+	// 直连/代理列表展示全部域名，页面默认折叠前 10 条。
+	if rd.TopProxy, err = s.TopHosts(startHour, "proxy", 0); err != nil {
 		return nil, err
 	}
 	rd.TopProxy = filterHosts(rd.TopProxy, func(h HostStat) bool { return h.Proxy > 0 })
-	if rd.TopDirect, err = s.TopHosts(startHour, "direct", limit); err != nil {
+	if rd.TopDirect, err = s.TopHosts(startHour, "direct", 0); err != nil {
 		return nil, err
 	}
 	rd.TopDirect = filterHosts(rd.TopDirect, func(h HostStat) bool { return h.Direct > 0 })
+	if clients, err := s.HostClients(startHour, "proxy"); err != nil {
+		return nil, err
+	} else {
+		attachClients(rd.TopProxy, clients)
+	}
+	if clients, err := s.HostClients(startHour, "direct"); err != nil {
+		return nil, err
+	} else {
+		attachClients(rd.TopDirect, clients)
+	}
 	if rd.ErrorCategories, err = s.ErrorCategories(startHour); err != nil {
 		return nil, err
 	}
@@ -89,6 +102,32 @@ func filterHosts(in []HostStat, keep func(HostStat) bool) []HostStat {
 		}
 	}
 	return out
+}
+
+func attachClients(hosts []HostStat, byHost map[string][]ClientCount) {
+	for i := range hosts {
+		hosts[i].Clients = byHost[hosts[i].Host]
+	}
+}
+
+// clientLabel 把主机对应的发起 IP 列表压缩为表格展示文本。
+func clientLabel(clients []ClientCount) string {
+	if len(clients) == 0 {
+		return "-"
+	}
+	const maxShow = 3
+	parts := make([]string, 0, maxShow)
+	for i, c := range clients {
+		if i >= maxShow {
+			break
+		}
+		parts = append(parts, c.Client)
+	}
+	s := strings.Join(parts, "、")
+	if len(clients) > maxShow {
+		s += fmt.Sprintf(" 等 %d 个", len(clients))
+	}
+	return s
 }
 
 func fmtNum(n int64) string {
@@ -205,11 +244,11 @@ func writeHostTable(b *strings.Builder, title string, hosts []HostStat, loc *tim
 		fmt.Fprintf(b, "暂无数据。\n\n")
 		return
 	}
-	fmt.Fprintf(b, "| # | 域名/主机 | 类型 | 合计 | 代理 | 直连 | 拦截 | 代理率 |\n")
-	fmt.Fprintf(b, "|---:|---|---|---:|---:|---:|---:|---:|\n")
+	fmt.Fprintf(b, "| # | 域名/主机 | 类型 | 发起 IP | 合计 | 代理 | 直连 | 拦截 | 代理率 |\n")
+	fmt.Fprintf(b, "|---:|---|---|---|---:|---:|---:|---:|---:|\n")
 	for i, h := range hosts {
-		fmt.Fprintf(b, "| %d | %s | %s | %s | %s | %s | %s | %s |\n",
-			i+1, mdEscape(h.Host), h.Kind, fmtNum(h.Total), fmtNum(h.Proxy),
+		fmt.Fprintf(b, "| %d | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			i+1, mdEscape(h.Host), h.Kind, mdEscape(clientLabel(h.Clients)), fmtNum(h.Total), fmtNum(h.Proxy),
 			fmtNum(h.Direct), fmtNum(h.Block), hostRate(h))
 	}
 	fmt.Fprintf(b, "\n")

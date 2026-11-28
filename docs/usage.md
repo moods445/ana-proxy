@@ -166,7 +166,18 @@ ana-proxy <命令> [短参数]
 
 ## 构建与部署
 
-源码位于 `src/`，在该目录下构建：
+构建与部署分离：
+
+```sh
+./build.sh     # 仅编译 linux/arm64 静态二进制到 src/ana-proxy
+./deploy.sh    # 上传到 openwrt:/root/xray/ 并校验版本
+
+# 覆盖参数
+TARGET_ARCH=arm64 ./build.sh
+DEPLOY_HOST=openwrt DEPLOY_DIR=/root/xray ./deploy.sh
+```
+
+手动构建（源码位于 `src/`）：
 
 ```sh
 cd src
